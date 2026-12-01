@@ -116,9 +116,9 @@ across all four RK4 stages of each plant step. [Plant implementation](src/furuta
 
 ## Observations, starts, and episode outcomes
 
-Both input channels use seven float32 features in this order. The actor
-uses measured angles and estimated velocities. Each critic uses the
-corresponding true simulator quantities.
+The actor and critics use the same seven float32 features in this order
+from the true simulated state by default. In the optional encoder mode,
+the actor uses measured angles and estimated velocities in those features.
 
 $$
 o_k =
@@ -154,7 +154,7 @@ violation ends it early. The horizon is a time limit in training. If
 integration fails, terminate from the last finite state and report a violation. The final evaluation uses the
 success rules specified below. [Task implementation](src/furuta_env.py)
 
-## Encoder and privileged observations
+## Optional encoder and privileged observations
 
 At each encoder tick $j$, sample two independent zero-mean Gaussian errors
 and add them to the true angles. The standard deviation is
@@ -184,7 +184,8 @@ from the measured channel. Both critics and their target copies evaluate
 the resulting action with the clean channel. The critic uses the clean
 physical state and previous action. The encoder filter's internal memory
 is implicit in this approximation. The plant, reward, and success criteria
-use the clean state. The actor export consumes measured features.
+use the clean state. The exported actor has the same feature order for
+either training mode.
 
 ## Reward and energy potential
 
@@ -221,11 +222,14 @@ The potential is bounded and uses the same discount as SAC.
 $$
 \Phi(x)=-0.25\thinspace\frac{d(x)^2}{1+d(x)^2},
 \qquad
-r_k=r_k^0+\gamma\Phi^+(x_{k+1})-\Phi(x_k),
+r_k=r_k^0+0.25 B_k+\gamma\Phi^+(x_{k+1})-\Phi(x_k),
 \qquad \gamma=0.99.
 $$
 
-Use $\Phi^+=0$ for a true termination and $\Phi^+=\Phi$ for continuing
+Here $B_k=1$ when a safe control decision ends inside the balance box
+and is zero otherwise. This payment applies once per decision, including
+the decision that earns the +100 hold bonus. `Training.balance_reward`
+sets its coefficient. Use $\Phi^+=0$ for a true termination and $\Phi^+=\Phi$ for continuing
 steps and time-limit truncations. SAC bootstraps through time limits.
 This energy term shapes the reward. The controller still chooses the
 current, and the energy calculation uses pendulum motion alone.
@@ -286,8 +290,8 @@ $$
 Generate 192 starting error states uniformly inside the teaching box with
 the training seed, offset the pendulum coordinate by $\pi$, and simulate
 each for at most 120 ms (24 decisions). Before each step, stop the example
-trajectory if it has left the teaching box. Save the measured observation and the normalized LQR target computed
-on the true state. Assign each saved observation an independent
+trajectory if it has left the teaching box. Save the actor's observation
+and the normalized LQR target computed on the true state. Assign each saved observation an independent
 $\mathcal U[-1,1)$ previous command. This randomized feature is for the
 training example. The plant advances under the teacher's held current.
 
@@ -312,19 +316,33 @@ $$
 
 Run 500 actor Adam updates on $L_{\mathrm{teach}}$ before collecting
 environment transitions. Reuse that optimizer and add
-$5\nabla L_{\mathrm{teach}}$ to each SAC actor update. For replay
-observations in the LQR box, detach the action and log probability on
-the SAC actor gradient path. Those samples still contribute forward
-values, critic learning, and temperature learning. The box test uses
-cosine thresholds for the angles and absolute normalized speed
-thresholds. The learned policy supplies the rollout commands after
+$5\nabla L_{\mathrm{teach}}$ to each SAC actor update. By default
+(`lqr_fade_start = None`), the hard gate gives replay samples inside or
+on the LQR box zero SAC actor gradient and samples outside it the full
+gradient. Both gates use the angles and speeds in the actor observation.
+For the optional cubic experiment, let $r$ be the largest of the four
+absolute errors divided by their corresponding LQR box limits. The SAC
+actor gradient uses the fraction
+
+$$
+t=\mathrm{clip}\left(\frac{r-r_0}{1-r_0},0,1\right),
+\qquad g=t^2(3-2t),\qquad r_0=0.60.
+$$
+
+Either gate scales the backward gradients through both the sampled action
+and its log probability. The forward quantities used in the critic and
+temperature calculations retain their original values. The teacher loss
+keeps its fixed weight. The exploration rule continues to use the hard
+box, with cosine thresholds for the angles and absolute normalized
+speed thresholds. The learned policy supplies the rollout commands after
 random replay warm-up, including when the system is near upright.
 
 ## SAC updates and checkpoint choice
 
 The implementation uses Stable-Baselines3 SAC with two critics and
 their target copies. In the equations below, $o_m$ and $o_c$ denote
-measured and clean features. Let $d=1$ on true termination and $d=0$
+the actor and critic features. These are identical in the default recipe
+and differ in the optional encoder mode. Let $d=1$ on true termination and $d=0$
 otherwise, including time limits. With $\tilde a'\sim\pi(\cdot\mid o_m')$,
 the one-step target is
 
@@ -362,7 +380,8 @@ update, with $\tau=0.005$. [SAC paper](https://arxiv.org/abs/1812.05905)
 
 | Setting                         | Current value                                                |
 | ------------------------------- | ------------------------------------------------------------ |
-| Training seed and budget        | 0 and 300,000 decisions                                      |
+| Training seed and budget        | 1 and 550,000 decisions                                      |
+| Immediate balance reward        | +0.25 per safe decision ending in the balance box            |
 | Replay warm-up and capacity     | 50,000 uniform-action decisions and 1,000,000 transitions    |
 | Optimizer                       | Adam, learning rate $2\times10^{-4}$, replay batch 256       |
 | Update cadence                  | One SAC gradient step per control decision after warm-up     |

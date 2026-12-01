@@ -98,8 +98,8 @@ class EncoderSettings:
 
 @dataclass(frozen=True)
 class Training:
-    seed: int = 0
-    decisions: int = 300_000
+    seed: int = 1
+    decisions: int = 550_000
     validation_every: int = 25_000
     validation_episodes: int = 50
     validation_seed: int = 10_000
@@ -119,6 +119,12 @@ class Training:
     energy_weight: float = 0.25
     teacher_pretrain_updates: int = 500
     teacher_loss_weight: float = 5.0
+    balance_reward: float = 0.25
+    lqr_fade_start: float | None = None
+
+    def __post_init__(self):
+        if self.lqr_fade_start is not None and not 0 <= self.lqr_fade_start < 1:
+            raise ValueError("LQR fade start must be in [0, 1), or None for the hard gate")
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,8 @@ class Evaluation:
 
 TASK = Task()
 ENCODER = EncoderSettings()
+# Assign ENCODER here to train with simulated measurements.
+TRAINING_ENCODER: EncoderSettings | None = None
 TRAINING = Training()
 EVALUATION = Evaluation()
 

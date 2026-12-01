@@ -1,5 +1,7 @@
 """The periodic direct-current swing-up and balance task."""
 
+from math import isfinite
+
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
@@ -208,11 +210,15 @@ class FurutaSwingUpEnv(gym.Env):
 
     metadata = {"render_modes": []}
 
-    def __init__(self, config: Task = TASK, *, continue_after_success=False, encoder_settings=None) -> None:
+    def __init__(self, config: Task = TASK, *, continue_after_success=False,
+                 encoder_settings=None, balance_reward=0.0) -> None:
         super().__init__()
+        if not isfinite(balance_reward) or balance_reward < 0:
+            raise ValueError("Balance reward must be finite and nonnegative")
         self.config = config
         self.continue_after_success = continue_after_success
         self.render_mode = None
+        self.balance_reward = balance_reward
         self.plant = FurutaPendulum(sample_time=config.sample_time)
         self.action_space = spaces.Box(-1.0, 1.0, shape=(1,), dtype=np.float32)
         features = spaces.Box(-1.0, 1.0, shape=(7,), dtype=np.float32)
@@ -341,6 +347,8 @@ class FurutaSwingUpEnv(gym.Env):
             previous_action,
             self.config,
         )
+        if self.balance_reward and self.success_step_count and not is_unsafe:
+            reward += self.balance_reward
         if completed_this_step:
             reward += self.config.terminal_success_bonus
         if integration_failed and within_matlab_constraints(

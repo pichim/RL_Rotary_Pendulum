@@ -184,9 +184,9 @@ Mean validation successes across the five checkpoints from 450k through
 respectively. Selected +0.25 actors passed all upright and post-capture
 tests. Seed 0 scored 97/100 at 200 Hz with three unsafe starts and 100/100
 at 500 Hz. Seeds 1 and 2 scored 100/100 at both rates with zero violations.
-The baseline reward and early-stop training remain active. The two discarded
+The +0.25 reward and early-stop training are now the defaults. The historical
 experiment launchers and their exact source snapshot are in the local
-`runs/robustness_20261127/` directory alongside the experiment patch and
+`runs_old/robustness_20261127/` directory alongside the experiment patch and
 its base commit.
 
 | Actor for stress evaluation | Local run                                   | Selected checkpoint |
@@ -220,7 +220,7 @@ speed. Kick recovery time is measured from the impulse to the start of
 the final uninterrupted balance, for starts that held balance immediately
 before the kick and recovered by the end.
 
-The local `runs/robustness_20261127/` directory contains the reproducible
+The local `runs_old/robustness_20261127/` directory contains the reproducible
 `stress_eval.py`, the source used by the workers, per-episode CSV, summary
 JSON, and SHA-256 checkpoint identifiers.
 
@@ -291,7 +291,7 @@ No simulated safety guard tripped in these 160 rollouts. The initial
 training setting is 75 µrad so sensor corruption starts small at both
 rates. These estimates characterize the sensor model and the previous actor.
 The local encoder simulation artifacts are in
-`runs/encoder_simulation_20261127/`.
+`runs_old/encoder_simulation_20261127/`.
 
 
 
@@ -314,21 +314,178 @@ at 75 µrad. At 500 Hz both averaged about 12.2 A/s RMS slew on this
 panel. At 150 µrad, the selected seed-0 actor scored 4/16 at 200 Hz,
 the older reference scored 12/16, and the new seed-1 and seed-2 actors
 each scored 15/16. The matched, per-episode replay results are in
-`runs/encoder_simulation_20261127/matched_trained_actors.json`. These
+`runs_old/encoder_simulation_20261127/matched_trained_actors.json`. These
 results compare the whole encoder-training recipe with the earlier
 reference. The sweep used the same privileged-critic design for all
 three new seeds.
 
 ### Retained training runs
 
-| Role | Run under `runs/` | Selected checkpoint |
-| --- | --- | ---: |
-| Encoder-trained candidate at 75 µrad | `local_20261127_185228_020464` | 550k |
-| Ideal-trained control for matched comparisons | `balance_control_s2_20261127_164233_625456` | 425k |
+`runs/` holds the three original +0.25 balance-reward runs. Seed 0 ran
+in the initial comparison. Seeds 1 and 2 ran in parallel with their
+respective zero-bonus controls. The saved task and training settings for
+all three match the restored recipe after accounting for the seed.
 
-The next controller comparison should use the hardware's measured
-encoder and velocity-estimator characteristics. Completed runs outside
-this shortlist were moved to `runs_old/`. Result files in archived
-runs preserve their original model paths. The local robustness scripts
-resolve checkpoints in both directories. The two evidence folders in
-`runs/` contain test results and reproducibility files.
+| Seed | Run under `runs/` | Selected step | Nominal successes at 200 / 500 Hz | Safety trips at 200 / 500 Hz |
+| --- | --- | ---: | ---: | ---: |
+| 0 | `balance_dense_20261127_150536_324609` | 500k | 97/100 · 100/100 | 3 · 0 |
+| 1 | `balance_dense_s1_20261127_164233_627566` | 425k | 100/100 · 100/100 | 0 · 0 |
+| 2 | `balance_dense_s2_20261127_164233_627004` | 300k | 100/100 · 100/100 | 0 · 0 |
+
+`python -u src/train.py` starts a fresh seed-1 run for 550,000 decisions.
+It trains and validates at 200 Hz with ideal observations, a hard LQR gate,
+and a +0.25 immediate training reward for a safe decision ending in the
+balance box. The selected seed-1 checkpoint scored 50/50 in validation at
+425k. Its last checkpoint scored 0/50, so use the selected checkpoint for
+comparison. `python -u src/train_seeds.py` repeats the recipe for seeds 0–2.
+
+Other runs and the experiment evidence are preserved under `runs_old/`.
+Saved result JSON can contain the original model path. The repo keeps the
+documentation in Git and ignores both local run directories. The tracked
+`models/reference/` remains available for standalone evaluation on a fresh
+checkout.
+
+A 512-decision seed-1 comparison with a shortened plant horizon matched
+the archived experiment source exactly for saved model and optimizer
+tensors, validation, exported-actor diagnostics, and checked 200 and
+500 Hz evaluation outputs. This checks the restored training path. The
+full-run results above come from the original 550,000-decision runs.
+
+## LQR gradient fade on 2026-12-01
+
+The encoder-trained seed-0 checkpoint and the ideal-trained seed-2
+control were replayed on 16 starts (seeds 91100–91115), at both rates
+with 75 and 150 µrad encoder noise. The study applied each candidate
+gate to the same simulated trajectories. It compared the gate computed
+with measurement noise against an observer using the same 100 Hz
+filter with zero encoder noise. There were 224,128 observations in
+total and 4,835 with reference radius in [0.75, 1.25].
+
+The table reports the percentage of near-boundary samples whose
+SAC-gradient fraction changed by more than 0.5 due to encoder noise.
+
+| Gate | 75 µrad, both rates | 150 µrad, both rates | 75 µrad, training rate only |
+| --- | ---: | ---: | ---: |
+| Hard switch | 7.75% | 16.30% | 9.82% |
+| Cubic from 0.60 | 1.13% | 9.14% | 1.60% |
+| Cubic from 0.70 | 2.96% | 13.51% | 3.42% |
+| Cubic from 0.80 | 5.92% | 17.14% | 6.85% |
+
+The 0.60–1.0 cubic best reduced large changes among the tested widths
+from 0.60 to 0.95. It released on average 1.14% of the full SAC gradient
+over 200 Hz samples inside the box at the nominal noise setting. That
+average includes many states close to equilibrium. At twice the noise
+and 200 Hz, it reduced large changes while increasing the mean absolute
+change from 0.182 to 0.197.
+
+The fade applies only to the SAC actor gradient. Teacher weighting,
+the near-equilibrium probes, and exploration still use their previous
+rules. The width probe and its complete results are in the local
+`runs_old/lqr_gate_design_20261201/` directory.
+
+### Three-seed training comparison
+
+The two encoder-trained sweeps used seeds 0–2, 550,000 decisions per seed,
+and identical saved training settings except for `lqr_fade_start` (`None`
+or `0.60`). Both trained at 200 Hz with the 16×16 actor, 64×64 critics,
+and 75 µrad encoder noise. The cubic sweep took about 69 minutes for all
+three parallel jobs, including evaluation. The ideal-input sweep also
+used a different reward and serves as a historical reference.
+
+Each entry gives the mean number of successes out of 50 over the last
+five validation checkpoints (450k–550k), followed by the final count.
+The nine TensorBoard event logs match all 198 saved validation points.
+
+| Seed | Ideal inputs, hard gate | Encoder noise, hard gate | Encoder noise, cubic fade |
+| --- | ---: | ---: | ---: |
+| 0 | 15.0 / 1 | 17.8 / 50 | 0.0 / 0 |
+| 1 | 33.6 / 45 | 0.8 / 1 | 21.2 / 6 |
+| 2 | 50.0 / 50 | 12.4 / 50 | 46.2 / 50 |
+
+Each encoder-noise sweep reached 50/50 at 16 checkpoints across all seeds.
+Cubic seed 0 fell from 50/50 at 300k to 0/50 from 350k onward. At 550k it
+reached mechanical capture in 50/50 episodes and the LQR teaching box in
+1/50. Its strongest saved checkpoint came from 200k. The standard
+evaluations below use the selected checkpoint at both rates.
+
+| Cubic seed | Selected step | Nominal successes at 200 / 500 Hz, out of 100 | Post-capture successes at 200 / 500 Hz, out of 30 | Safety trips at 200 / 500 Hz |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 200k | 100 / 100 | 30 / 30 | 0 / 0 |
+| 1 | 300k | 97 / 97 | 27 / 27 | 3 / 3 |
+| 2 | 550k | 99 / 99 | 30 / 30 | 1 / 1 |
+
+All three recovered from 81/81 upright starts at both rates. Prior
+encoder-trained seed 0 also passed the full standard evaluation, with
+mean nominal balance times of 2.44 and 2.44 s versus 2.61 and 2.64 s for
+cubic seed 0. Cubic seed 2 reached balance in 2.19 and 2.18 s on average
+among successful starts and had the smallest static LQR current error
+(21 mA mean absolute error). Its nominal safety trip occurred on start
+80069 at both rates.
+
+### Matched encoder replays
+
+An initial replay used seeds 91100–91115 at both rates and 75 and 150 µrad
+noise. It also tested 16 signed axes and diagonals at each of two radii
+(0.95 and 1.05 times the LQR bounds) with 75 µrad noise. All five actors
+passed the boundary cases at both rates. At 150 µrad and 200 Hz, cubic
+seed 0 passed 15/16, the hard-gate encoder seed 0 passed 4/16, and the
+archived balance-reward seed 1 passed 16/16. The rollout evidence is in
+`runs_old/lqr_gate_evaluation_20261201/`.
+
+The held-out comparison used seeds 93000–93127 for both the initial
+state and the encoder stream. These starts are distinct from the
+validation, standard evaluation, and initial replay panels. All actors
+used the 1 ms simulated plant, ±1 A limit, 5 s horizon, and final 1 s
+balance hold. The encoder sampled every 1 ms with a 100 Hz velocity-filter
+pole and independent Gaussian angle noise at 75 or 150 µrad per channel.
+Older policies trained on ideal observations received the same measured
+features for this replay. The run identifiers identify saved policies.
+
+| Controller | Local run directory | Checkpoint |
+| --- | --- | ---: |
+| Cubic seed 0 | `runs_old/local_20261201_183947_190984` | 200k |
+| Encoder hard-gate seed 0 | `runs_old/local_20261127_185228_020464` | 550k |
+| Ideal-input hard-gate seed 2 | `runs_old/balance_control_s2_20261127_164233_625456` | 425k |
+| Balance-reward seed 1 | `runs/balance_dense_s1_20261127_164233_627566` | 425k |
+
+| Controller | 200 Hz, 75 µrad | 200 Hz, 150 µrad | 500 Hz, 75 µrad | 500 Hz, 150 µrad |
+| --- | ---: | ---: | ---: | ---: |
+| Cubic seed 0 | 128/128 | 120/128 | 128/128 | 128/128 |
+| Encoder hard-gate seed 0 | 128/128 | 22/128 | 128/128 | 128/128 |
+| Ideal-input hard-gate seed 2 | 128/128 | 105/128 | 128/128 | 128/128 |
+| Archived balance-reward seed 1 | 128/128 | 128/128 | 128/128 | 128/128 |
+
+No simulator guard tripped in the 2,048 rollouts. At 200 Hz and 150 µrad,
+cubic seed 0 succeeded on every start the encoder hard-gate checkpoint
+passed and on 98 additional starts. The archived balance-reward actor
+passed all eight starts where the cubic timed out. At 200 Hz and 75 µrad,
+the ideal-input reference reached balance fastest (2.22 s mean), followed
+by the encoder hard gate (2.43 s), the cubic (2.60 s), and the archived
+balance-reward actor (2.68 s). The archive's mean per-episode RMS current
+slew was 7.13 A/s versus the cubic's 6.45 A/s on that panel. At 150 µrad,
+raising the rate to 500 Hz increased that metric from 9.70 to 20.30 A/s
+for the cubic, and from 10.25 to 20.09 A/s for the archive.
+
+The balance-reward checkpoint led on simulated noise tolerance. This
+comparison motivated restoring its training recipe. The cubic fade
+remains opt-in. The three-seed comparison does not establish a consistent
+training benefit from the fade. Actual encoder noise remains unmeasured
+in the project, so the stress test compares the two stated simulation levels.
+
+The local `runs_old/lqr_gate_held_out_20261201/` directory contains the replay
+and summary scripts, all episode rows, and SHA-256 fingerprints of the
+four checkpoints. From the repository root, with those checkpoints in
+place, reproduce the rows and table with:
+
+```bash
+PYTHONPATH=src python -B -u runs_old/lqr_gate_held_out_20261201/held_out_replay.py
+PYTHONPATH=src python -B runs_old/lqr_gate_held_out_20261201/summarize.py
+```
+
+The tracked unit tests cover the hard mask, reflection symmetry of the
+cubic gate, and scaling of both SAC gradient paths with unchanged
+forward values. An additional short run exercised training, checkpoint
+reload, export, and both evaluations for each gate. With 256 decisions
+and a shortened simulation horizon, the hard-gate checkpoint and Adam
+state tensors, validation metrics, local diagnostics, and evaluation
+summaries matched commit `c7fec62` exactly, ignoring output paths.

@@ -3,9 +3,9 @@
 Train one symmetric neural controller from scratch with SAC for the periodic
 Furuta pendulum. The controller commands up to ±1 A. LQR supplies local
 training examples. The benchmarks evaluate the learned actor and include
-LQR as a local comparison. The actor trains on simulated encoder features
-and the critics use clean simulator features. The equations, observations, reward, and
-learning procedure are in [README_MATH.md](README_MATH.md).
+LQR as a local comparison. The default recipe uses ideal simulator
+observations for the actor and critics. The equations, observations,
+reward, and learning procedure are in [README_MATH.md](README_MATH.md).
 
 ## Train and evaluate
 
@@ -19,8 +19,11 @@ python -u src/train.py
 ```
 
 Edit [src/config.py](src/config.py) to change the training or evaluation
-settings. The current defaults use a 16×16 actor, 64×64 critics, and
-300,000 decisions. Training ends an episode on the first uninterrupted
+settings. The default reproduces the archived balance-reward experiment's
+seed-1 recipe with a 16×16 actor, 64×64 critics, 550,000 decisions, and
+a +0.25 reward per safe decision ending inside the balance box. The
+archived run selected its 425,000-decision checkpoint through validation.
+Training ends an episode on the first uninterrupted
 one-second hold, a safety violation, or the five-second limit. Checkpoint
 validation runs to five seconds unless a safety violation ends it early.
 Both use 200 Hz. The selected checkpoint then runs through the nominal, upright, and
@@ -30,7 +33,7 @@ command is held for five integration steps at 200 Hz and two at 500 Hz.
 
 The trainer prints a new `runs/local_…/` directory with these outputs.
 
-- `config.json`, `encoder.json`, and `training.json` record the task, encoder, and training settings.
+- `config.json` and `training.json` record the task and training settings. Runs using the simulated encoder also write `encoder.json`.
 - `best/best_model.zip` is the selected checkpoint. `actor.pt2` is its exported actor.
 - `evaluation/` and `evaluation_500hz/` contain the effective task settings, benchmark results, and selected episode plots.
 - `capture_starts.csv` is the shared post-capture fixture. `timing.json` records training and total evaluation time.
@@ -62,7 +65,12 @@ All other settings come from [src/config.py](src/config.py).
 Each seed gets its own run directory and both rate evaluations.
 Worker messages share the terminal.
 
-## Encoder and velocity estimate
+New runs use the hard gate for the SAC actor gradient. Set
+`Training.lqr_fade_start` to `0.60` to repeat the cubic fade experiment.
+Both settings use the same LQR teaching examples, equilibrium probes, and
+exploration rule. See the [seed sweep and controller comparison](PRESERVATION.md#lqr-gradient-fade-on-2026-12-01).
+
+## Optional encoder and velocity estimate
 
 The four encoder settings are in [src/config.py](src/config.py). Encoder
 sampling defaults to 1 ms, an assumption based on the simulator step, with
@@ -71,11 +79,14 @@ RMS on each joint. The simulator derives measured velocity from wrapped
 encoder-angle differences and the one-pole filter. Rewards and safety checks
 use the true plant state.
 
-Training and final evaluation use the saved encoder model. Keep
-`encoder.json` with `config.json` when moving a new checkpoint.
-Older checkpoints use their original ideal-input evaluation. The exported
-`actor.pt2` still takes seven features, including the two estimated speeds.
-Run the encoder and velocity estimator before constructing those features.
+Set `TRAINING_ENCODER = ENCODER` to train the actor on the simulated
+measurements while the critics use ideal features. Set
+`Training.balance_reward = 0.0` as well to repeat the earlier encoder
+sweep with the hard gate. Final evaluation of an encoder-trained checkpoint
+uses its saved `encoder.json`; the default ideal-input checkpoint uses
+ideal features in its final benchmark. The held-out noise replay evaluates
+the same exported input features with simulated encoder measurements. See
+the [replay results](PRESERVATION.md#matched-encoder-replays).
 
 ## Keep training running over SSH
 

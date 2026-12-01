@@ -17,6 +17,7 @@ configure_runtime()
 import numpy as np
 import torch
 from stable_baselines3 import SAC
+from stable_baselines3.sac.policies import Actor
 
 from evaluate import capture_panel, evaluate_rates, load_task, nominal_start, plot_episode, rollout
 from furuta_env import Encoder, FurutaSwingUpEnv, matlab_reward, unsafe
@@ -133,9 +134,11 @@ class ReferenceTests(unittest.TestCase):
         encoder = replace(ENCODER, sample_time=task.sample_time)
         with TemporaryDirectory() as tmp:
             run = Path(tmp) / "run"
-            with self.assertRaisesRegex(ValueError, "500 Hz must span a whole number"):
-                train(run, task, encoder=encoder)
-            self.assertFalse(run.exists())
+            for settings in (None, encoder):
+                with self.subTest(encoder=settings):
+                    with self.assertRaisesRegex(ValueError, "500 Hz must span a whole number"):
+                        train(run, task, encoder=settings)
+                    self.assertFalse(run.exists())
 
     def test_seed_worker_pins_cpu_and_overrides_only_seed_and_budget(self):
         settings = Training(decisions=125_000, gamma=0.995)
@@ -223,6 +226,57 @@ class ReferenceTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["balance_finish_s"], .025)
         self.assertAlmostEqual(metrics["longest_hold_s"], .015)
 
+    def test_cubic_releases_the_gradient_symmetrically_on_all_four_axes(self):
+        env = FurutaSwingUpEnv(REFERENCE_TASK, encoder_settings=ENCODER)
+        model = SAC(ReflectedPolicy, env, seed=0, device="cpu", policy_kwargs={
+            "lqr_observation_limits": lqr_observation_limits(REFERENCE_TASK), "lqr_fade_start": .60,
+        })
+        actor = model.actor
+        radii = (0.0, .60, .80, 1.0, 1.10)
+        expected = torch.tensor([0., 0., .5, 1., 1.])
+        arm, pendulum, arm_speed, pendulum_speed = REFERENCE_TASK.teacher_bounds
+        for axis in range(4):
+            observations = torch.tensor([[0., 1., 0., 0., 1., 0., 0.]] * len(radii))
+            for index, radius in enumerate(radii):
+                if axis < 2:
+                    first, limit = (0, arm) if axis == 0 else (3, pendulum)
+                    observations[index, first:first+2] = torch.tensor([np.sin(radius*limit), np.cos(radius*limit)])
+                else:
+                    feature, limit, scale = ((2, arm_speed, REFERENCE_TASK.max_abs_omega1) if axis == 2
+                                             else (5, pendulum_speed, REFERENCE_TASK.max_abs_omega2))
+                    observations[index, feature] = radius * limit / scale
+            with self.subTest(axis=axis):
+                fraction = actor.sac_gradient_fraction(observations)
+                torch.testing.assert_close(fraction, expected)
+                torch.testing.assert_close(
+                    actor.sac_gradient_fraction(observations * torch.tensor(REFLECTION)),
+                    fraction, atol=0, rtol=0,
+                )
+
+    def test_cubic_scales_sac_gradients_without_changing_forward_values(self):
+        env = FurutaSwingUpEnv(REFERENCE_TASK, encoder_settings=ENCODER)
+        model = SAC(ReflectedPolicy, env, seed=0, device="cpu", policy_kwargs={
+            "lqr_observation_limits": lqr_observation_limits(REFERENCE_TASK), "lqr_fade_start": .60,
+        })
+        actor = model.actor
+        measured = torch.tensor([[0., 1., .8 * REFERENCE_TASK.teacher_bounds[2] / REFERENCE_TASK.max_abs_omega1,
+                                  0., 1., 0., 0.]])
+        obs = {"measured": measured, "clean": torch.ones_like(measured)}
+        gradients = []
+        with torch.random.fork_rng():
+            torch.manual_seed(17)
+            reference = Actor.action_log_prob(actor, measured)
+            torch.manual_seed(17)
+            faded = actor.action_log_prob(obs)
+            for raw, scaled in zip(reference, faded):
+                torch.testing.assert_close(raw, scaled, atol=0, rtol=0)
+                params = tuple(actor.parameters())
+                full_grad = torch.autograd.grad(raw.sum(), params, retain_graph=True)
+                faded_grad = torch.autograd.grad(scaled.sum(), params, retain_graph=True)
+                gradients.append(sum(g.abs().sum().item() for g in full_grad))
+                torch.testing.assert_close(faded_grad, tuple(g*.5 for g in full_grad), atol=1e-7, rtol=1e-5)
+        self.assertTrue(all(value > 0 for value in gradients))
+
     def test_checkpoint_ties_use_safety_then_balance_time(self):
         hold = {"balanced": True, "unsafe": False, "balance_finish_s": 2.5}
         slow = dict(hold, balance_finish_s=3.0)
@@ -244,6 +298,24 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(info["command_current"], 0.25)
         self.assertEqual(env.unwrapped.plant_step_count, REFERENCE_TASK.action_repeat)
         self.assertFalse(terminated or truncated)
+
+    def test_balance_reward_is_paid_per_safe_decision_inside_the_box(self):
+        task = replace(REFERENCE_TASK, balance_hold_time=.010)
+        plain = FurutaSwingUpEnv(task)
+        dense = FurutaSwingUpEnv(task, balance_reward=.25)
+        for state, bonuses, terminals in (
+            ([0., np.pi, 0., 0.], (.25, .25), (False, True)),
+            ([0., 0., 0., 0.], (0., 0.), (False, False)),
+            ([0., np.pi, 40., 0.], (0.,), (True,)),
+        ):
+            with self.subTest(state=state):
+                for env in (plain, dense):
+                    env.reset(seed=1, options={"initial_state": state})
+                for bonus, done in zip(bonuses, terminals):
+                    _, baseline, plain_done, _, _ = plain.step([0.])
+                    _, reward, dense_done, _, _ = dense.step([0.])
+                    self.assertAlmostEqual(reward - baseline, bonus)
+                    self.assertEqual((plain_done, dense_done), (done, done))
 
     def test_crossing_pi_preserves_current_reward_and_speed_guard(self):
         state = np.array([0.12, np.pi + 0.03, 0.10, 0.34])

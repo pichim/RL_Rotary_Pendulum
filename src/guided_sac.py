@@ -58,7 +58,7 @@ class LQRController:
 
 
 class ReflectedActor(Actor):
-    def __init__(self, *args, lqr_observation_limits=None, **kwargs):
+    def __init__(self, *args, lqr_observation_limits=None, lqr_fade_start=None, **kwargs):
         super().__init__(*args, **kwargs)
         if self.use_sde:
             raise ValueError("The reflected actor uses a squashed Gaussian without gSDE.")
@@ -67,6 +67,15 @@ class ReflectedActor(Actor):
             lqr_observation_limits, dtype=torch.float32,
         )
         self.register_buffer("lqr_observation_limits", limits, persistent=False)
+        self.lqr_fade_start = lqr_fade_start
+        bounds = None
+        if limits is not None and lqr_fade_start is not None:
+            arm_cos, pendulum_cos, arm_speed, pendulum_speed = lqr_observation_limits
+            bounds = torch.tensor(
+                [math.acos(arm_cos), math.acos(pendulum_cos), arm_speed, pendulum_speed],
+                dtype=torch.float32,
+            )
+        self.register_buffer("lqr_region_bounds", bounds, persistent=False)
 
     def inside_lqr_region(self, obs):
         arm_cos, pendulum_cos, arm_speed, pendulum_speed = self.lqr_observation_limits
@@ -76,6 +85,19 @@ class ReflectedActor(Actor):
             & (obs[..., 2].abs() <= arm_speed)
             & (obs[..., 5].abs() <= pendulum_speed)
         )
+
+    def sac_gradient_fraction(self, obs):
+        """Cubic release of the SAC gradient across the outer LQR region."""
+        errors = torch.stack((
+            torch.atan2(obs[..., 0], obs[..., 1]),
+            torch.atan2(obs[..., 3], obs[..., 4]),
+            obs[..., 2],
+            obs[..., 5],
+        ), dim=-1)
+        radius = (errors.abs() / self.lqr_region_bounds).amax(dim=-1)
+        start = self.lqr_fade_start
+        t = ((radius - start) / (1.0 - start)).clamp(0.0, 1.0)
+        return t.square() * (3.0 - 2.0 * t)
 
     def get_action_dist_params(self, obs):
         if isinstance(obs, dict):
@@ -96,11 +118,17 @@ class ReflectedActor(Actor):
             obs = obs["measured"]
         action, log_prob = super().action_log_prob(obs)
         if self.lqr_observation_limits is not None and torch.is_grad_enabled():
-            local = self.inside_lqr_region(obs)
-            # Only the teacher updates the actor directly on local states.
-            # Preserve forward values for SAC's critic and entropy calculations.
-            action = torch.where(local.unsqueeze(-1), action.detach(), action)
-            log_prob = torch.where(local, log_prob.detach(), log_prob)
+            # Change only the actor gradient. SAC still sees the same sampled
+            # action and log probability in its critic and entropy calculations.
+            if self.lqr_fade_start is None:
+                local = self.inside_lqr_region(obs)
+                action = torch.where(local.unsqueeze(-1), action.detach(), action)
+                log_prob = torch.where(local, log_prob.detach(), log_prob)
+            else:
+                fraction = self.sac_gradient_fraction(obs)
+                fixed_action, fixed_log_prob = action.detach(), log_prob.detach()
+                action = fixed_action + fraction.unsqueeze(-1) * (action - fixed_action)
+                log_prob = fixed_log_prob + fraction * (log_prob - fixed_log_prob)
         return action, log_prob
 
 
@@ -129,18 +157,21 @@ class ReflectedCritic(ContinuousCritic):
 
 class ReflectedPolicy(SACPolicy):
     def __init__(
-        self, *args, actor_observes_previous_command=True, lqr_observation_limits=None, **kwargs
+        self, *args, actor_observes_previous_command=True, lqr_observation_limits=None,
+        lqr_fade_start=None, **kwargs
     ):
         # The saved reference's SB3 policy kwargs include this value.
         if not actor_observes_previous_command:
             raise ValueError("The nominal controller requires seven observations")
         self.lqr_observation_limits = lqr_observation_limits
+        self.lqr_fade_start = lqr_fade_start
         super().__init__(*args, **kwargs)
 
     def _get_constructor_parameters(self):
         parameters = super()._get_constructor_parameters()
         parameters["actor_observes_previous_command"] = True
         parameters["lqr_observation_limits"] = self.lqr_observation_limits
+        parameters["lqr_fade_start"] = self.lqr_fade_start
         return parameters
 
     def _channel_kwargs(self, kwargs, features_extractor, channel):
@@ -153,7 +184,9 @@ class ReflectedPolicy(SACPolicy):
 
     def make_actor(self, features_extractor=None):
         kwargs = self._channel_kwargs(self.actor_kwargs, features_extractor, "measured")
-        return ReflectedActor(**kwargs, lqr_observation_limits=self.lqr_observation_limits).to(self.device)
+        return ReflectedActor(
+            **kwargs, lqr_observation_limits=self.lqr_observation_limits, lqr_fade_start=self.lqr_fade_start,
+        ).to(self.device)
 
     def make_critic(self, features_extractor=None):
         kwargs = self._channel_kwargs(self.critic_kwargs, features_extractor, "clean")

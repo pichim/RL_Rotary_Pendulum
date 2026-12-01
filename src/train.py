@@ -4,13 +4,13 @@ from argparse import ArgumentParser
 from dataclasses import asdict, replace
 from datetime import datetime
 from importlib.metadata import version
-from math import isclose
+from math import isclose, isfinite
 import platform
 import shutil
 import sys
 from time import perf_counter
 
-from config import ENCODER, EVALUATION, RUNS, TASK, TRAINING, configure_runtime
+from config import EVALUATION, RUNS, TASK, TRAINING, TRAINING_ENCODER, configure_runtime
 
 configure_runtime()
 
@@ -25,12 +25,15 @@ from guided_sac import (
 )
 
 
-def train(directory, task=TASK, settings=TRAINING, *, encoder=ENCODER):
+def train(directory, task=TASK, settings=TRAINING, *, encoder=TRAINING_ENCODER):
     if not isclose(task.control_period, 0.005):
         raise ValueError("Training requires a 5 ms control period (200 Hz)")
+    if not isfinite(settings.balance_reward) or settings.balance_reward < 0:
+        raise ValueError("Balance reward must be finite and nonnegative")
+    repeat_500hz = task.steps_at_rate(500)
     if encoder is not None:
         encoder.plant_steps(task)
-        encoder.plant_steps(replace(task, action_repeat=task.steps_at_rate(500)))
+        encoder.plant_steps(replace(task, action_repeat=repeat_500hz))
     interval = min(settings.validation_every, settings.decisions)
     if (interval <= 0 or settings.train_frequency < 1 or settings.decisions % interval
             or settings.decisions % settings.train_frequency or settings.validation_episodes < 1
@@ -51,7 +54,10 @@ def train(directory, task=TASK, settings=TRAINING, *, encoder=ENCODER):
         "packages": {name: version(name) for name in ("numpy", "torch", "gymnasium", "stable-baselines3")},
     })
     training = Monitor(
-        EnergyShaping(FurutaSwingUpEnv(task, encoder_settings=encoder), settings.gamma, settings.energy_weight),
+        EnergyShaping(
+            FurutaSwingUpEnv(task, encoder_settings=encoder, balance_reward=settings.balance_reward),
+            settings.gamma, settings.energy_weight,
+        ),
         filename=str(directory / "training"), info_keywords=MONITOR_KEYS,
     )
     validation = Monitor(
@@ -70,6 +76,7 @@ def train(directory, task=TASK, settings=TRAINING, *, encoder=ENCODER):
                 "net_arch": {"pi": list(settings.actor_widths), "qf": list(settings.critic_widths)},
                 "actor_observes_previous_command": True,
                 "lqr_observation_limits": lqr_observation_limits(task),
+                "lqr_fade_start": settings.lqr_fade_start,
             },
             tensorboard_log=str(directory / "tensorboard"), device="cpu", verbose=1,
         )
